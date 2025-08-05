@@ -121,6 +121,16 @@ if __name__ == "__main__":
                         default=False,
                         action='store_true',
                         help="whether to quantize the weights of medusa heads")
+    # ReDrafter
+    parser.add_argument('--redrafter_model_dir', type=str, default=None)
+    parser.add_argument('--redrafter_num_beams', type=int, default=None)
+    parser.add_argument('--redrafter_draft_len_per_beam', type=int, default=None)
+    parser.add_argument(
+        "--redrafter_no_greedy_search",
+        action="store_false",
+        default=True,
+        dest="redrafter_greedy_search"
+    )
 
     # auto quantization
     parser.add_argument(
@@ -179,6 +189,11 @@ if __name__ == "__main__":
             medusa_model_dir=args.medusa_model_dir,
             quant_medusa_head=args.quant_medusa_head,
             auto_quantize_bits=args.auto_quantize_bits,
+            # ReDrafter
+            redrafter_model_dir=args.redrafter_model_dir,
+            redrafter_num_beams=args.redrafter_num_beams,
+            redrafter_draft_len_per_beam=args.redrafter_draft_len_per_beam,
+            redrafter_greedy_search=args.redrafter_greedy_search,
             device_map=args.device_map)
     elif args.nemo_ckpt_path is not None:
         quantize_nemo_and_export(nemo_ckpt_path=args.nemo_ckpt_path,

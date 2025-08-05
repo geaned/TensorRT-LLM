@@ -39,6 +39,11 @@ from ..mapping import Mapping
 from .image_processing import MllamaImageProcessor
 from .mode import QuantAlgo
 
+# ReDrafter
+from argparse import Namespace
+from pathlib import Path
+import safetensors
+
 EMPTY_CFG = {
     "quant_cfg": {
         "*weight_quantizer": {
@@ -503,6 +508,144 @@ def quantize_model(model, quant_cfg, calib_dataloader, batch_size, qformat,
                                                                start_time))
     return model
 
+# functions taken from tensorrt utils in order to prevent circular import
+def get_weight(named_params, prefix, dtype):
+    if named_params[prefix + '.weight'].dtype != dtype:
+        named_params[prefix +
+                     '.weight'].data = named_params[prefix +
+                                                    '.weight'].to(dtype)
+    return named_params[prefix + '.weight'].detach()
+
+def get_bias(named_params, prefix, dtype):
+    if named_params[prefix + '.bias'].dtype != dtype:
+        named_params[prefix + '.bias'].data = named_params[prefix +
+                                                           '.bias'].to(dtype)
+    return named_params[prefix + '.bias'].detach()
+
+def get_weight_and_bias(named_params, prefix, dtype):
+    return get_weight(named_params, prefix,
+                      dtype), get_bias(named_params, prefix, dtype)
+
+def split(v, tp_size, idx, dim=0):
+    if tp_size == 1:
+        return v
+    if len(v.shape) == 1:
+        return torch.chunk(v, tp_size)[idx].contiguous()
+    else:
+        return torch.chunk(v, tp_size, dim=dim)[idx].contiguous()
+
+# function taken from redrafter example
+def hf_drafter(
+    hf_model,  # Namespace
+    mapping,
+    dtype,
+    additional_tllm_prefix: str,
+):
+    """
+    Possible tensor names for Drafter checkpoints:
+        input_proj.weight
+        input_proj.bias
+        lm_head.0.linear.weight
+        lm_head.0.linear.bias
+        lm_head.1.linear.weight
+        lm_head.1.linear.bias
+        lm_head.2.weight
+        rnn_u.weight
+        rnn_u.bias
+        rnn_w.weight
+
+        OR
+
+        input_projs.weight
+        input_projs.bias
+        lm_heads.0.linear.weight
+        lm_heads.0.linear.bias
+        lm_heads.1.linear.weight
+        lm_heads.1.linear.bias
+        lm_heads.2.weight
+
+        OR
+
+        0.0.linear.weight
+        0.0.linear.bias
+        0.1.linear.weight
+        0.1.linear.bias
+        0.2.weight
+
+    """
+
+    def get_weight_and_bias_with_multiple_possible_names(
+            model_params, dtype, names_to_try, bias=True):
+        w, b = None, None
+        for name in names_to_try:
+            try:
+                if bias:
+                    w, b = get_weight_and_bias(model_params, name, dtype)
+                else:
+                    w = get_weight(model_params, name, dtype)
+                break
+            except:
+                pass
+        if not bias:
+            return w
+        return w, b
+
+    weights = {}
+    # TODO: When ReDrafter is added to Transformers
+    # model_params = dict(hf_model.named_parameters())
+
+    model_params = dict(hf_model.named_parameters)
+
+    if hf_model.config.hidden_size * 2 != hf_model.config.exit_dim:
+        input_proj_weight, input_proj_bias = get_weight_and_bias_with_multiple_possible_names(
+            model_params, dtype, ["input_proj", "input_projs"])
+        weights[f"{additional_tllm_prefix}input_proj.weight"] = split(
+            input_proj_weight, mapping.tp_size, mapping.tp_rank, dim=0)
+        weights[f"{additional_tllm_prefix}input_proj.bias"] = split(
+            input_proj_bias, mapping.tp_size, mapping.tp_rank, dim=0)
+
+    for layer_idx in range(hf_model.config.num_draft_layers):
+        layer_weight, layer_bias = get_weight_and_bias_with_multiple_possible_names(
+            model_params, dtype, [
+                f"lm_head.{layer_idx}.linear", f"lm_heads.{layer_idx}.linear",
+                f"0.{layer_idx}.linear"
+            ])
+        weights[
+            f"{additional_tllm_prefix}layers.{layer_idx}.linear.weight"] = split(
+                layer_weight, mapping.tp_size, mapping.tp_rank, dim=0)
+        weights[
+            f"{additional_tllm_prefix}layers.{layer_idx}.linear.bias"] = split(
+                layer_bias, mapping.tp_size, mapping.tp_rank, dim=0)
+
+    last_layer_weight = get_weight_and_bias_with_multiple_possible_names(
+        model_params,
+        dtype, [
+            f"lm_head.{hf_model.config.num_draft_layers}",
+            f"lm_heads.{hf_model.config.num_draft_layers}",
+            f"0.{hf_model.config.num_draft_layers}"
+        ],
+        bias=False)
+    weights[f"{additional_tllm_prefix}lm_head.weight"] = split(
+        last_layer_weight, mapping.tp_size, mapping.tp_rank, dim=0)
+
+    if hf_model.config.rnn:
+        # rnn_u has both weight and bias
+        rnn_u_weight, rnn_u_bias = get_weight_and_bias(model_params, "rnn_u",
+                                                       dtype)
+        weights[f"{additional_tllm_prefix}rnn_u.weight"] = split(
+            rnn_u_weight, mapping.tp_size, mapping.tp_rank, dim=0)
+        weights[f"{additional_tllm_prefix}rnn_u.bias"] = split(rnn_u_bias,
+                                                               mapping.tp_size,
+                                                               mapping.tp_rank,
+                                                               dim=0)
+
+        # rnn_w only has weight
+        rnn_w_weight = get_weight(model_params, "rnn_w", dtype)
+        weights[f"{additional_tllm_prefix}rnn_w.weight"] = split(
+            rnn_w_weight, mapping.tp_size, mapping.tp_rank, dim=0)
+
+    return weights
+
 
 def combine_medusa_weight(tp_size, pp_size, base_model_output_dir,
                           num_medusa_heads, num_medusa_layers, max_draft_len,
@@ -595,6 +738,11 @@ def quantize_and_export(*,
                         medusa_model_dir=None,
                         quant_medusa_head=None,
                         auto_quantize_bits=None,
+                        # ReDrafter
+                        redrafter_model_dir=None,
+                        redrafter_num_beams=None,
+                        redrafter_draft_len_per_beam=None,
+                        redrafter_greedy_search=None,
                         device_map="auto"):
     '''
         Load model from the model_dir, call Modelopt to quantize the model, and then export
@@ -842,6 +990,84 @@ def quantize_and_export(*,
                                   num_medusa_heads, num_medusa_layers,
                                   max_draft_len, medusa_hidden_act,
                                   medusa_model_dir, quant_medusa_head)
+
+        elif redrafter_model_dir is not None:   # same implementation for ReDrafter
+            with open(Path(redrafter_model_dir, "config.json")) as fp:
+                drafter_hf_config = Namespace(**json.load(fp))
+
+            ckpt_file = Path(redrafter_model_dir, "model.safetensors")
+            if not Path.exists(ckpt_file):
+                ckpt_file = Path(redrafter_model_dir, "model.pt")
+            print(f"Loading drafter from {ckpt_file}")
+            if str(ckpt_file).endswith(".safetensors"):
+                drafter_ckpt = {}
+                with safetensors.safe_open(ckpt_file, framework="pt",
+                                        device="cpu") as f:
+                    key: str = None
+                    for key in f.keys():
+                        drafter_ckpt[key] = f.get_tensor(key)
+            else:
+                drafter_ckpt = torch.load(ckpt_file, map_location='cpu')
+
+            hf_model = Namespace(**{
+                "named_parameters": drafter_ckpt,
+                "config": drafter_hf_config
+            })
+
+            for rank in range(tp_size):
+                # 1. Load medusa weight for each rank
+                drafter_weights = hf_drafter(
+                    hf_model,
+                    Mapping(
+                        world_size=tp_size,
+                        rank=rank,
+                        tp_size=tp_size,
+                        pp_size=1
+                    ),
+                    dtype=str_dtype_to_torch(dtype),
+                    additional_tllm_prefix='drafter.',
+                )
+
+                # 2. Load base model safetensors (after quant)
+                base_model_weights = load_file(
+                    f"{export_path}/rank{rank}.safetensors")
+
+                # 3. Combine and save weight
+                base_model_weights.update(drafter_weights)
+                save_file(base_model_weights,
+                        f"{export_path}/rank{rank}.safetensors")
+
+            # 4. Add medusa config into config.json
+            with open(f"{export_path}/config.json", 'r') as f:
+                base_model_config = json.load(f)
+                f.close()
+
+            with open(f"{redrafter_model_dir}/config.json", 'r') as fp:
+                drafter_config = json.load(fp)
+
+            with open(f"{export_path}/config.json", 'w') as f:
+                base_model_config['base_model_architecture'] = base_model_config['architecture']
+                base_model_config['architecture'] = "ReDrafterForCausalLM"
+                base_model_config['quantization']['exclude_modules'] = [
+                    'lm_head',
+                    '*router',
+                    '*vocab_embedding',
+                    '*position_embedding',
+                    '*block_embedding',
+                    'drafter*'  # ReDrafter naming
+                ]
+                base_model_config['redrafter_num_layers'] = drafter_config['num_draft_layers']
+                base_model_config['redrafter_hidden_size'] = drafter_config['hidden_size']
+                base_model_config['redrafter_exit_dim'] = drafter_config['exit_dim']
+                base_model_config['redrafter_is_rnn'] = drafter_config['rnn']
+
+                base_model_config['redrafter_num_beams'] = redrafter_num_beams
+                base_model_config['redrafter_draft_len_per_beam'] = redrafter_draft_len_per_beam
+                base_model_config['redrafter_greedy_search'] = redrafter_greedy_search
+                json.dump(base_model_config, f, indent=4)
+
+            torch.cuda.empty_cache()
+            logger.info("Combine ReDrafter weight, done.")
 
         # Workaround for mllama
         if model_type == 'mllama':
